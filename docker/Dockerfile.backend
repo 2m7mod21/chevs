@@ -1,0 +1,35 @@
+# ── Backend Dockerfile ────────────────────────────────────────────────────────
+# Includes FFmpeg for video processing and AES-128 encryption.
+
+FROM node:20-alpine AS base
+
+# Install FFmpeg (needed by fluent-ffmpeg)
+RUN apk add --no-cache ffmpeg
+
+WORKDIR /app
+
+# ── Dependencies stage ────────────────────────────────────────────────────────
+FROM base AS deps
+COPY package*.json ./
+RUN npm ci --only=production
+
+# ── Production stage ──────────────────────────────────────────────────────────
+FROM base AS runner
+WORKDIR /app
+
+# Create non-root user for security
+RUN addgroup -g 1001 -S nodejs && \
+    adduser -S securevid -u 1001 -G nodejs
+
+# Create data directories with correct ownership
+RUN mkdir -p /app/data/videos /app/data/raw /app/data/keys && \
+    chmod 700 /app/data/keys && \  
+    chown -R securevid:nodejs /app/data
+
+COPY --from=deps /app/node_modules ./node_modules
+COPY --chown=securevid:nodejs . .
+
+USER securevid
+
+EXPOSE 4000
+CMD ["node", "src/index.js"]

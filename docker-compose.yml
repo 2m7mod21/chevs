@@ -1,0 +1,138 @@
+version: '3.9'
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SecureVid — Docker Compose
+#
+# Services:
+#   mongo     — MongoDB for users/videos/metadata
+#   redis     — Redis for BullMQ job queue
+#   backend   — Express API + key delivery
+#   worker    — BullMQ video processing worker (FFmpeg)
+#   frontend  — Next.js app
+#
+# SECURITY NOTES:
+#   - The `keys` volume is NEVER mounted into the frontend container
+#   - The `videos` volume (encrypted segments) is only in backend/worker
+#   - MongoDB and Redis are NOT exposed on host ports in production
+#     (remove ports: sections below before deploying)
+# ──────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── MongoDB ────────────────────────────────────────────────────────────────
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-changeme}
+    # PRODUCTION: Remove this ports section — only backend should access mongo
+    ports:
+      - "27017:27017"
+    networks:
+      - internal
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD:-redispass}
+    volumes:
+      - redis_data:/data
+    # PRODUCTION: Remove ports
+    ports:
+      - "6379:6379"
+    networks:
+      - internal
+
+  # ── Backend API ────────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: ../docker/Dockerfile.backend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      BASE_URL: ${BASE_URL:-http://localhost:4000}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      MONGODB_URI: mongodb://${MONGO_USER:-admin}:${MONGO_PASSWORD:-changeme}@mongo:27017/securevid?authSource=admin
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redispass}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
+      JWT_EXPIRES: ${JWT_EXPIRES:-7d}
+      VIDEOS_DIR: /app/data/videos
+      UPLOAD_DIR: /app/data/raw
+      KEYS_DIR: /app/data/keys
+    volumes:
+      - video_data:/app/data/videos
+      - upload_raw:/app/data/raw
+      - key_store:/app/data/keys       # SECURITY: Only backend + worker mount keys
+    ports:
+      - "4000:4000"
+    depends_on:
+      - mongo
+      - redis
+    networks:
+      - internal
+      - public
+
+  # ── Video Processing Worker ────────────────────────────────────────────────
+  worker:
+    build:
+      context: ./backend
+      dockerfile: ../docker/Dockerfile.backend
+    restart: unless-stopped
+    command: node src/queue/worker.js
+    environment:
+      NODE_ENV: production
+      MONGODB_URI: mongodb://${MONGO_USER:-admin}:${MONGO_PASSWORD:-changeme}@mongo:27017/securevid?authSource=admin
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redispass}
+      VIDEOS_DIR: /app/data/videos
+      UPLOAD_DIR: /app/data/raw
+      KEYS_DIR: /app/data/keys
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+    volumes:
+      - video_data:/app/data/videos
+      - upload_raw:/app/data/raw
+      - key_store:/app/data/keys
+    depends_on:
+      - mongo
+      - redis
+    networks:
+      - internal
+
+  # ── Next.js Frontend ───────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../docker/Dockerfile.frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${BASE_URL:-http://localhost:4000}
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: ${BASE_URL:-http://localhost:4000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    networks:
+      - public
+
+volumes:
+  mongo_data:
+  redis_data:
+  video_data:
+  upload_raw:
+  key_store:   # SECURITY: Named volume for encryption keys — never bind-mount to host
+
+networks:
+  internal:    # Backend services communicate here (not exposed)
+    driver: bridge
+  public:      # Frontend ↔ Backend HTTP
+    driver: bridge
